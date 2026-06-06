@@ -1,0 +1,63 @@
+#!/bin/sh
+# lan-lockdown {on|off|status} - block all off-LAN egress on the stock Creality Hi.
+#
+# Creality stripped iptables, nft, and fw3 out of the stock OS, so there is no firewall
+# to use. This uses iproute2 blackhole routes instead, which the stock kernel supports.
+#
+# How it works: two /1 routes (0.0.0.0/1 and 128.0.0.0/1) cover the entire IPv4 space and
+# are more specific than the 0.0.0.0/0 default, so they win for any destination that does
+# not have a more specific route. The private LAN ranges are given more specific routes via
+# the gateway, so the printer still reaches your router, your PC, and local services. Every
+# other address (the public internet, Creality Cloud) falls into the blackhole and is dropped.
+#
+# The gateway and interface are detected from the current default route, so there is nothing
+# unit-specific to edit. There is no IPv6 on this box.
+#
+# Note: with the lockdown ON, NTP and any package manager that reaches the internet (opkg,
+# pip) will fail. Turn it off, do the install, turn it on again.
+
+FLAG=/etc/lan-lockdown.on
+
+gw()  { ip route show default 2>/dev/null | awk '/default/{print $3; exit}'; }
+dev() { ip route show default 2>/dev/null | awk '/default/{print $5; exit}'; }
+
+on() {
+    GW=$(gw); DEV=$(dev)
+    [ -n "$GW" ] || { echo "no default gateway found; bring the network up first"; exit 1; }
+    # keep the private LAN reachable through the gateway (the local subnet already has a
+    # connected route, which is more specific and is left untouched)
+    ip route replace 10.0.0.0/8     via "$GW" dev "$DEV" 2>/dev/null
+    ip route replace 172.16.0.0/12  via "$GW" dev "$DEV" 2>/dev/null
+    ip route replace 192.168.0.0/16 via "$GW" dev "$DEV" 2>/dev/null
+    # blackhole everything else
+    ip route replace blackhole 0.0.0.0/1
+    ip route replace blackhole 128.0.0.0/1
+    touch "$FLAG"
+    echo "lan-lockdown ON  (gateway $GW via $DEV; off-LAN blackholed, LAN preserved)"
+}
+
+off() {
+    ip route del blackhole 0.0.0.0/1   2>/dev/null
+    ip route del blackhole 128.0.0.0/1 2>/dev/null
+    rm -f "$FLAG"
+    echo "lan-lockdown OFF (off-LAN reachable again)"
+}
+
+status() {
+    if ip route show 2>/dev/null | grep -q '^blackhole 0.0.0.0/1'; then
+        echo "lan-lockdown: ON"
+    else
+        echo "lan-lockdown: OFF"
+    fi
+    echo "--- blackhole routes ---"
+    ip route show 2>/dev/null | grep '^blackhole' || echo "(none)"
+    echo "--- default route ---"
+    ip route show default 2>/dev/null || echo "(none)"
+}
+
+case "$1" in
+    on)             on ;;
+    off)            off ;;
+    status|"")      status ;;
+    *)              echo "usage: $0 {on|off|status}"; exit 1 ;;
+esac
